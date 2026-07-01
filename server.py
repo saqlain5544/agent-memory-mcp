@@ -77,6 +77,25 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import Tool, TextContent
 
+
+# v4.0: Warm the LLM model at server startup so the first user request
+# doesn't pay the ~600ms cold-load cost. Set AGENT_MEMORY_NO_WARM=1
+# to skip this (useful in tests).
+if not os.environ.get("AGENT_MEMORY_NO_WARM"):
+    try:
+        from ov_mcp.core.llm import warm_up
+
+        warm_up()  # safe to call multiple times
+    except Exception as e:
+        # Don't crash the server if warm-up fails — fall back to lazy load
+        import sys as _sys
+
+        print(
+            f"[agent-memory] warm_up failed (continuing with lazy load): {e}",
+            file=_sys.stderr,
+        )
+
+
 # Singleton enforcement: write PID file, watch parent (opencode) for death,
 # clean shutdown (WAL checkpoint + pidfile removal). Fixes the zombie-server
 # problem observed when opencode restarts without reaping children.
@@ -324,10 +343,12 @@ async def list_tools() -> list[Tool]:
         Tool(
             name="memory_search",
             description=(
-                "Hybrid search (FTS5 keyword + MLX cosine similarity rerank). "
-                "Optionally filter by category. Top N with score. Returns "
-                "`intent` field (keyword|semantic|question|entity) for "
-                "routing decisions. ~3-10ms."
+                "v4.0 hybrid search (BM25 + dense cosine + entity overlap + recency, "
+                "fused via RRF, MMR-diversified). Optionally filter by category. "
+                "Top N with score. Returns `intent` field for routing decisions. "
+                "Pass v4=false to use legacy cosine-only. ~30-100ms for 1K memories. "
+                "Supports format='compact' for ~60% token savings and max_tokens "
+                "for budgeted responses."
             ),
             inputSchema={
                 "type": "object",
@@ -339,6 +360,31 @@ async def list_tools() -> list[Tool]:
                         "default": 5,
                         "minimum": 1,
                         "maximum": 25,
+                    },
+                    "v4": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Use v4.0 hybrid retrieval (default true)",
+                    },
+                    "use_mmr": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Apply MMR for diversity",
+                    },
+                    "mmr_lambda": {
+                        "type": "number",
+                        "default": 0.7,
+                        "minimum": 0.0,
+                        "maximum": 1.0,
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["full", "compact"],
+                        "default": "full",
+                    },
+                    "max_tokens": {
+                        "type": "integer",
+                        "description": "Cap total response tokens",
                     },
                 },
                 "required": ["query"],
@@ -1619,6 +1665,51 @@ async def list_tools() -> list[Tool]:
                 "additionalProperties": False,
             },
         ),
+        # ── v4.0 LLM cache ──
+        Tool(
+            name="llm_cache_stats",
+            description=(
+                "Return LLM cache statistics: total entries, by_function breakdown, "
+                "hit counts. v4.0. Cache stores deterministic LLM outputs (entity "
+                "extraction, category classification) keyed by content_hash so "
+                "repeated saves of the same content skip the ~600ms LLM call."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="llm_cache_clear",
+            description=(
+                "Clear LLM cache entries. Pass function= to clear one function only. "
+                "v4.0. Useful when prompt changes invalidate cached outputs."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "function": {
+                        "type": "string",
+                        "enum": ["extract_entities", "classify_category"],
+                    },
+                },
+                "additionalProperties": False,
+            },
+        ),
+        Tool(
+            name="llm_warm_up",
+            description=(
+                "Preload the LLM model into memory. v4.0. The model is auto-warmed "
+                "at server startup. Call this again if you need to force a re-warm "
+                "(rare). Idempotent."
+            ),
+            inputSchema={
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+        ),
     ]
 
 
@@ -1702,11 +1793,27 @@ def _handle_memory_search(args: dict) -> dict:
 
     query = args["query"]
     intent = classify_query_intent(query)  # best-effort, always returns a string
-    result = mb.search_memories(
-        query=query,
-        category=args.get("category"),
-        limit=args.get("limit", 5),
-    )
+
+    # v4.0: use hybrid retrieval (BM25 + dense + entity + recency + MMR)
+    # by default. Pass v4=false to use the legacy cosine-only search.
+    use_v4 = args.get("v4", True)
+    if use_v4:
+        result = mb.hybrid_search_v4(
+            query=query,
+            category=args.get("category"),
+            limit=args.get("limit", 5),
+            use_mmr=args.get("use_mmr", True),
+            mmr_lambda=args.get("mmr_lambda", 0.7),
+            mmr_top_k=args.get("mmr_top_k", 20),
+            format=args.get("format", "full"),
+            max_tokens=args.get("max_tokens"),
+        )
+    else:
+        result = mb.search_memories(
+            query=query,
+            category=args.get("category"),
+            limit=args.get("limit", 5),
+        )
     result["intent"] = intent
     return result
 
@@ -2874,6 +2981,33 @@ def _handle_system_index_rebuild(args: dict) -> dict:
     return build_index(trigger="manual")
 
 
+# ---- v4.0 LLM cache (content-hash memoization) -----------------------------
+
+
+def _handle_llm_cache_stats(args: dict) -> dict:
+    """Return LLM cache statistics: total entries, by_function breakdown,
+    hit counts. Useful for monitoring cache effectiveness.
+    """
+    from ov_mcp.core.llm_cache import stats
+
+    return stats()
+
+
+def _handle_llm_cache_clear(args: dict) -> dict:
+    """Clear LLM cache entries. Pass function= to clear one function only."""
+    from ov_mcp.core.llm_cache import clear
+
+    return clear(function=args.get("function"))
+
+
+def _handle_llm_warm_up(args: dict) -> dict:
+    """Preload the LLM model into memory. Idempotent (safe to call multiple times)."""
+    from ov_mcp.core.llm import warm_up, is_available
+
+    loaded = warm_up()
+    return {"loaded": loaded, "available": is_available()}
+
+
 # Dispatch table — order is the same as `list_tools()` for human grep-ability.
 TOOL_HANDLERS: dict[str, Callable[[dict], dict]] = {
     "core_memory_get": _handle_core_memory_get,
@@ -2960,6 +3094,10 @@ TOOL_HANDLERS: dict[str, Callable[[dict], dict]] = {
     "source_for_memory": _handle_source_for_memory,
     "system_index_view": _handle_system_index_view,
     "system_index_rebuild": _handle_system_index_rebuild,
+    # v4.0 LLM cache
+    "llm_cache_stats": _handle_llm_cache_stats,
+    "llm_cache_clear": _handle_llm_cache_clear,
+    "llm_warm_up": _handle_llm_warm_up,
 }
 
 

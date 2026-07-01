@@ -214,6 +214,82 @@ def _generate(
         return ""
 
 
+def chat(
+    *,
+    system: Optional[str] = None,
+    user: Optional[str] = None,
+    prompt: Optional[str] = None,
+    max_tokens: int = 200,
+    temperature: float = 0.0,
+    category: Optional[str] = None,
+) -> dict:
+    """Public chat API. Pass either (system, user) for ChatML or (prompt) for raw.
+
+    Returns:
+      {
+        "text": str,        # the model's response (cleaned)
+        "model": str,       # model identifier
+        "latency_ms": float,
+        "category": str | None,
+      }
+
+    Deterministic for greedy decoding (our default).
+    """
+    if prompt and not (system or user):
+        # Raw prompt mode: just the prompt
+        full_prompt = prompt
+        system_msg = ""
+        user_msg = prompt
+    elif system and user:
+        system_msg = system
+        user_msg = user
+        full_prompt = _chat_prompt(system, user)
+    else:
+        raise ValueError("chat() requires either prompt= or (system= and user=)")
+
+    if not _ensure_model():
+        return {
+            "text": "",
+            "model": _CURRENT_MODEL or "none",
+            "latency_ms": 0.0,
+            "category": category,
+            "error": "model not available",
+        }
+
+    # Truncate to stay within token budget
+    user_msg = _truncate_input(user_msg)
+
+    t0 = time.perf_counter()
+    try:
+        from mlx_lm import generate as _mlx_gen
+
+        raw = _mlx_gen(_model, _tokenizer, prompt=full_prompt, max_tokens=max_tokens)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+
+        cleaned = _clean_output(raw)
+
+        _health.calls += 1
+        _health.last_latency_ms = elapsed_ms
+        _health.total_latency_ms += elapsed_ms
+
+        return {
+            "text": cleaned,
+            "model": _CURRENT_MODEL or "none",
+            "latency_ms": elapsed_ms,
+            "category": category,
+        }
+    except Exception as e:
+        _health.calls += 1
+        _health.failures += 1
+        return {
+            "text": "",
+            "model": _CURRENT_MODEL or "none",
+            "latency_ms": (time.perf_counter() - t0) * 1000,
+            "category": category,
+            "error": str(e),
+        }
+
+
 # ── Model loading ───────────────────────────────────────────────────────
 
 
@@ -258,6 +334,25 @@ def _ensure_model() -> bool:
         _AVAILABLE = False
         print("[llm] no small model available", file=sys.stderr)
         return False
+
+
+def warm_up() -> bool:
+    """Preload the model into memory. Call this at MCP server startup
+    to eliminate the ~600ms cold start on the first user request.
+
+    Returns True if model is loaded, False if no model is available.
+
+    Safe to call multiple times — subsequent calls are no-ops.
+    """
+    return _ensure_model()
+
+
+def model_id() -> str:
+    """Return the current model identifier (for cache key).
+
+    Falls back to 'none' if no model is loaded.
+    """
+    return _CURRENT_MODEL or "none"
 
 
 # ── Public functions ────────────────────────────────────────────────────
@@ -392,7 +487,10 @@ def _keyword_score(content: str) -> dict[str, float]:
 
 
 def _model_classify(content: str) -> Optional[str]:
-    """Use the model for semantic classification with few-shot examples."""
+    """Use the model for semantic classification with few-shot examples.
+
+    v4.0: cache-aside via llm_cache. Same content → skip ~600ms LLM call.
+    """
     system = (
         "Classify text into ONE category. Valid: insight, gotcha, error, blocker, decision, correction, fact, pattern.\n"
         "Rules:\n"
@@ -416,7 +514,19 @@ def _model_classify(content: str) -> Optional[str]:
         "Return ONLY one lowercase word. No explanation."
     )
     user = f"Text: {_truncate_input(content, 500)}\nCategory:"
-    result = _generate(system, user, max_tokens=10)
+
+    # v4.0: cache-aside
+    from ov_mcp.core.llm_cache import cached_or_call
+
+    def _call():
+        return _generate(system, user, max_tokens=10)
+
+    result, _ = cached_or_call(
+        content=content,
+        function="classify_category",
+        call_fn=_call,
+        model_id=_CURRENT_MODEL or "default",
+    )
     for word in result.lower().replace(".", " ").replace(",", " ").split():
         word = word.strip()
         if word in _VALID_CATEGORIES:

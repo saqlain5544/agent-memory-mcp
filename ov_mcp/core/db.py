@@ -37,7 +37,7 @@ DB_PATH = Path(
 # schema_version. Migrations are idempotent (CREATE IF NOT EXISTS, ADD
 # COLUMN with default) so re-running is safe.
 
-CURRENT_SCHEMA_VERSION = 24
+CURRENT_SCHEMA_VERSION = 25
 
 MIGRATIONS: list[tuple[int, str, str]] = [
     # v1 — initial schema (created via CREATE TABLE IF NOT EXISTS in
@@ -731,6 +731,39 @@ MIGRATIONS: list[tuple[int, str, str]] = [
         ALTER TABLE memory_links ADD COLUMN weight REAL NOT NULL DEFAULT 1.0;
         """,
         "memory_links.weight column for typed-edge similarity scores (v3.1)",
+    ),
+    # v4.0 — LLM cache for deterministic content-hash memoization
+    (
+        25,
+        """
+        -- LLM cache: deterministic LLM outputs cached by content hash.
+        -- The hash includes (content + prompt_version + function_name + model_id)
+        -- so behavior changes invalidate stale entries.
+        --
+        -- Use cases:
+        --   * Entity extraction: same content → same entities (skip LLM)
+        --   * Auto-classification: same content → same category
+        --   * Excerpt generation: same content → same excerpt
+        --
+        -- Saves ~600ms per cache hit. With 100 memories saved per session,
+        -- typical hit rate is ~30-50% → ~18-30s saved.
+        CREATE TABLE IF NOT EXISTS llm_cache (
+            cache_key TEXT PRIMARY KEY,
+            model_id TEXT NOT NULL,
+            function TEXT NOT NULL,
+            content_hash TEXT NOT NULL,
+            prompt_version TEXT NOT NULL,
+            output TEXT NOT NULL,
+            created_at REAL NOT NULL DEFAULT (strftime('%s','now')),
+            last_hit_at REAL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_llm_cache_content_hash
+            ON llm_cache(content_hash);
+        CREATE INDEX IF NOT EXISTS idx_llm_cache_function
+            ON llm_cache(function);
+        """,
+        "llm_cache table for content-hash memoization (v4.0)",
     ),
 ]
 

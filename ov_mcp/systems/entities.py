@@ -71,6 +71,9 @@ def _normalize_type(t: str) -> str:
 def extract_entities(content: str) -> list[dict]:
     """Extract entities from memory content using LFM2.5.
 
+    v4.0: caches LLM output by content_hash + prompt_version + model_id so
+    repeated saves of the same content skip the ~600ms LLM call.
+
     Returns list of {name, type, weight} dicts. Falls back to a heuristic
     regex extraction if the LLM call fails or isn't available.
     """
@@ -79,7 +82,7 @@ def extract_entities(content: str) -> list[dict]:
 
     # Try the LLM-based extraction first
     try:
-        from ov_mcp.core.llm import chat, is_available
+        from ov_mcp.core.llm import chat, is_available, model_id
 
         if is_available():
             prompt = (
@@ -91,13 +94,27 @@ def extract_entities(content: str) -> list[dict]:
                 "Limit to 5-8 entities. If no entities, return [].\n\n"
                 f"TEXT: {content[:1000]}"
             )
-            result = chat(
-                prompt=prompt,
-                max_tokens=400,
-                temperature=0.0,
-                category="entity_extraction",
+
+            # v4.0: cache-aside wrapper. Same content + same model +
+            # same prompt version → same output. Skips ~600ms LLM call.
+            from ov_mcp.core import llm_cache
+
+            def _call_llm():
+                result = chat(
+                    prompt=prompt,
+                    max_tokens=400,
+                    temperature=0.0,
+                    category="entity_extraction",
+                )
+                return (result.get("text") or "").strip()
+
+            text, was_cached = llm_cache.cached_or_call(
+                content=content,
+                function="extract_entities",
+                call_fn=_call_llm,
+                model_id=model_id(),
             )
-            text = (result.get("text") or "").strip()
+
             # Extract JSON array from response (LLM might add prose)
             # Look for [...] pattern
             m = re.search(r"\[[^\]]*\]", text, re.DOTALL)
