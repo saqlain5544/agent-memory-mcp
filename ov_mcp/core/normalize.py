@@ -27,6 +27,189 @@ import regex as _re_pattern
 
 MEMORY_CHAR_LIMIT = 2200  # agent-memory snapshot char cap
 USER_CHAR_LIMIT = 1375  # user-profile snapshot char cap
+TASK_CHAR_LIMIT = 800  # active-task snapshot char cap (always-in-context)
+"""Task snapshot holds the *currently in-flight* task: what the model is
+working on right now, the immediate next step, blockers. Distinct from
+the `task` system (persistent todos) — this is the active focus."""
+
+CORE_MEMORY_TARGETS = ("memory", "user", "task")
+CORE_MEMORY_CHAR_LIMITS = {
+    "memory": MEMORY_CHAR_LIMIT,
+    "user": USER_CHAR_LIMIT,
+    "task": TASK_CHAR_LIMIT,
+}
+
+
+# ============================================================================
+# Privacy scrubber (mirrors supermemory's <private>...</private> privacy tag)
+# ============================================================================
+# Used by every write path (capture daemon, memory_save, core_memory_set,
+# skill_create, snippet_save) so secrets tagged as private never reach SQLite.
+# Inspired by supermemory's privacy model. Linear-time via `regex` module.
+# Recursive regex for balanced `<private>...</private>` tags.
+# Uses the `regex` module's `(?R)` recursion (Thompson NFA, linear time
+# guaranteed — safe from ReDoS at any nesting depth). The pattern:
+#   <private>                         opening
+#     (?: [^<]                         plain text (no tag chars)
+#       | <(?!/?private>)              a tag that's NOT <private>/</private>
+#       | (?R)                         recurse into nested <private>...
+#     )*?
+#   </private>                        closing
+#
+# Combined with a post-pass that strips orphan `</private>` tags (unbalanced
+# closing tags left by malformed input — defense in depth).
+_PRIVATE_RE = _re_pattern.compile(
+    r"<private>(?:[^<]|<(?!/?private>)|(?R))*?</private>",
+    flags=_re_pattern.DOTALL | _re_pattern.IGNORECASE,
+)
+# Orphan closing tag pattern (post-pass cleanup)
+_ORPHAN_CLOSE_RE = _re_pattern.compile(
+    r"</private\s*>",
+    flags=_re_pattern.IGNORECASE,
+)
+
+
+def scrub_private(text: str) -> str:
+    """Remove `<private>...</private>` blocks from `text`.
+
+    Uses a recursive regex (Thompson NFA, linear time) for balanced
+    nesting. Also strips orphan `</private>` tags that are left over
+    from unbalanced input as a defense-in-depth post-pass. Whitespace
+    runs that result from the removal are collapsed; newlines are
+    preserved.
+
+    >>> scrub_private("API key is <private>sk-abc</private>")
+    'API key is'
+    >>> scrub_private("a <private>b</private> c <private>d</private> e")
+    'a c e'
+    >>> scrub_private("<private>only-secret</private>")
+    ''
+    >>> scrub_private("a <private>outer <private>inner</private> still_private</private> z")
+    'a z'  # audit H4 (sweep 4): nested + orphan tags fully scrubbed
+    >>> scrub_private("orphan </private> tag")
+    'orphan tag'  # audit H4 (sweep 4): orphan closing tags stripped
+    """
+    if not text:
+        return text
+    # Audit H4 (sweep 4): recursive regex handles balanced nesting.
+    out = _PRIVATE_RE.sub("", text)
+    # Post-pass: strip orphan `</private>` tags (defense in depth).
+    out = _ORPHAN_CLOSE_RE.sub("", out)
+    # Collapse runs of horizontal whitespace left by removals.
+    out = _re_pattern.sub(r"[ \t]{2,}", " ", out)
+    # Collapse 3+ consecutive newlines (left by multi-line block removal)
+    # down to 2 (= one blank line). This keeps readability without
+    # erasing paragraph breaks.
+    out = _re_pattern.sub(r"\n{3,}", "\n\n", out)
+    return out.strip()
+
+
+# ============================================================================
+# Container-tag scoping (supermemory-style user vs project isolation)
+# ============================================================================
+# Every memory can carry one container tag derived from the current git
+# identity ("user") and/or working directory ("project"). Filtering by scope
+# on recall lets you ask "what does THIS project know?" without bleeding
+# memories from other repos. Mirrors supermemory's
+# `opencode_user_{sha256(git_email)}` / `opencode_project_{sha256(cwd)}`
+# scheme but stays local-only (no network, no API).
+#
+# Env overrides:
+#   AGENT_MEMORY_TAG_PREFIX     — tag prefix (default "agent_memory")
+#   AGENT_MEMORY_USER_IDENTITY  — override git lookup (CI, headless)
+#   AGENT_MEMORY_PROJECT_PATH   — override cwd (CI, headless)
+# ============================================================================
+
+import hashlib
+import os
+import subprocess
+
+_TAG_PREFIX = os.environ.get("AGENT_MEMORY_TAG_PREFIX", "agent_memory")
+
+
+def _git_email() -> str:
+    """Best-effort git user.email lookup. Cached per process via env."""
+    cached = os.environ.get("_AGENT_MEMORY_GIT_EMAIL")
+    if cached is not None:
+        return cached
+    override = os.environ.get("AGENT_MEMORY_USER_IDENTITY")
+    if override:
+        os.environ["_AGENT_MEMORY_GIT_EMAIL"] = override
+        return override
+    email = ""
+    try:
+        # `git config --global user.email` is the closest to "the user's
+        # identity across machines" — matches supermemory's choice. 200ms
+        # timeout keeps the hot path safe.
+        out = subprocess.run(
+            ["git", "config", "--global", "user.email"],
+            capture_output=True,
+            text=True,
+            timeout=0.2,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            email = out.stdout.strip()
+    except Exception:
+        pass
+    if not email:
+        # Fall back to git env vars (set during commits).
+        email = (
+            os.environ.get("GIT_AUTHOR_EMAIL")
+            or os.environ.get("GIT_COMMITTER_EMAIL")
+            or ""
+        )
+    if not email:
+        email = "anonymous"
+    os.environ["_AGENT_MEMORY_GIT_EMAIL"] = email
+    return email
+
+
+def _project_path() -> str:
+    """Best-effort project identifier. Cached per process via env.
+
+    Resolves symlinks via os.path.realpath so the project tag is stable
+    across `/tmp` vs `/private/tmp` (macOS symlink), or any other
+    symlinked working directory. Without this, a script run from /tmp
+    would hash to a different project tag than a script run from the
+    same location through a symlink, silently breaking the scope filter.
+    """
+    cached = os.environ.get("_AGENT_MEMORY_PROJECT_PATH")
+    if cached is not None:
+        return cached
+    override = os.environ.get("AGENT_MEMORY_PROJECT_PATH")
+    if override:
+        os.environ["_AGENT_MEMORY_PROJECT_PATH"] = override
+        return override
+    try:
+        path = os.path.realpath(os.getcwd())
+    except Exception:
+        path = ""
+    os.environ["_AGENT_MEMORY_PROJECT_PATH"] = path or "default"
+    return path or "default"
+
+
+def _h(s: str) -> str:
+    return hashlib.sha256(s.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def compute_container_tag(scope: str) -> str:
+    """Compute the canonical container tag for a scope.
+
+    Mirrors supermemory: `{prefix}_user_{sha256(identity)}` or
+    `{prefix}_project_{sha256(path)}`. The prefix is taken from
+    `AGENT_MEMORY_TAG_PREFIX` (default "agent_memory"). Identity is the
+    git user.email; project is the current working directory.
+
+    >>> compute_container_tag("user").startswith("agent_memory_user_")
+    True
+    >>> compute_container_tag("project").startswith("agent_memory_project_")
+    True
+    """
+    if scope == "user":
+        return f"{_TAG_PREFIX}_user_{_h(_git_email())}"
+    if scope == "project":
+        return f"{_TAG_PREFIX}_project_{_h(_project_path())}"
+    raise ValueError(f"scope must be 'user' or 'project', got {scope!r}")
 
 
 # ============================================================================

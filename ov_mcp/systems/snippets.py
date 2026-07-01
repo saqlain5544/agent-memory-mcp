@@ -15,6 +15,7 @@ from typing import Optional
 
 from ov_mcp.core.db import conn, write_conn
 from ov_mcp.core.normalize import coerce_tags, make_uri, slug
+from ov_mcp.core.schema import snippets as _snippets_table
 from ov_mcp.shapes import shape_item, shape_list, shape_search
 
 
@@ -40,21 +41,29 @@ def save(
 
     with write_conn() as c:
         existing = c.execute(
-            "SELECT uri FROM snippets WHERE title=? AND language=?",
+            f"SELECT {_snippets_table.c.uri} FROM {_snippets_table.name} "
+            f"WHERE {_snippets_table.c.title}=? AND {_snippets_table.c.language}=?",
             (title, language),
         ).fetchone()
         if existing:
             uri = existing["uri"]
             c.execute(
-                "UPDATE snippets SET code=?, description=?, tags=?, source=?, "
-                "updated_at=strftime('%s','now'), archived=0 "
-                "WHERE uri=?",
+                f"UPDATE {_snippets_table.name} SET "
+                f"{_snippets_table.c.code}=?, {_snippets_table.c.description}=?, "
+                f"{_snippets_table.c.tags}=?, {_snippets_table.c.source}=?, "
+                f"{_snippets_table.c.updated_at}=strftime('%s','now'), "
+                f"{_snippets_table.c.archived}=0 "
+                f"WHERE {_snippets_table.c.uri}=?",
                 (code, description, json.dumps(tags), source, uri),
             )
         else:
             c.execute(
-                "INSERT INTO snippets (uri, title, language, code, description, tags, source) "
-                "VALUES (?,?,?,?,?,?,?)",
+                f"INSERT INTO {_snippets_table.name} "
+                f"({_snippets_table.c.uri}, {_snippets_table.c.title}, "
+                f"{_snippets_table.c.language}, {_snippets_table.c.code}, "
+                f"{_snippets_table.c.description}, {_snippets_table.c.tags}, "
+                f"{_snippets_table.c.source}) "
+                f"VALUES (?,?,?,?,?,?,?)",
                 (uri, title, language, code, description, json.dumps(tags), source),
             )
         c.commit()
@@ -76,18 +85,23 @@ def list_all(
 ) -> dict:
     """Canonical list shape: `{items, total, filter}`."""
     c = conn()
-    where = ["archived=0"]
+    where = [f"{_snippets_table.c.archived}=0"]
     params: list = []
     if language:
-        where.append("language=?")
+        where.append(f"{_snippets_table.c.language}=?")
         params.append(language)
     if tag:
-        where.append("tags LIKE ?")
-        params.append(f'%"{tag}"%')
+        safe_tag = tag.replace("%", "\\%").replace("_", "\\_")
+        where.append(f"{_snippets_table.c.tags} LIKE ? ESCAPE '\\'")
+        params.append(f'%"{safe_tag}"%')
     where_sql = " AND ".join(where)
     rows = c.execute(
-        f"SELECT uri, title, language, code, description, tags, source, created_at "
-        f"FROM snippets WHERE {where_sql} ORDER BY created_at DESC LIMIT ?",
+        f"SELECT {_snippets_table.c.uri}, {_snippets_table.c.title}, "
+        f"{_snippets_table.c.language}, {_snippets_table.c.code}, "
+        f"{_snippets_table.c.description}, {_snippets_table.c.tags}, "
+        f"{_snippets_table.c.source}, {_snippets_table.c.created_at} "
+        f"FROM {_snippets_table.name} WHERE {where_sql} "
+        f"ORDER BY {_snippets_table.c.created_at} DESC LIMIT ?",
         params + [limit],
     ).fetchall()
     items = [
@@ -115,19 +129,24 @@ def search(
     t0 = time.perf_counter()
     like = f"%{query}%"
     where = [
-        "archived=0",
-        "(title LIKE ? OR code LIKE ? OR description LIKE ? OR tags LIKE ?)",
+        f"{_snippets_table.c.archived}=0",
+        f"({_snippets_table.c.title} LIKE ? OR {_snippets_table.c.code} LIKE ? "
+        f"OR {_snippets_table.c.description} LIKE ? OR {_snippets_table.c.tags} LIKE ?)",
     ]
     params: list = [like, like, like, like]
     if language:
-        where.append("language=?")
+        where.append(f"{_snippets_table.c.language}=?")
         params.append(language)
     where_sql = " AND ".join(where)
     rows = (
         conn()
         .execute(
-            f"SELECT uri, title, language, code, description, tags, source, created_at "
-            f"FROM snippets WHERE {where_sql} ORDER BY created_at DESC LIMIT ?",
+            f"SELECT {_snippets_table.c.uri}, {_snippets_table.c.title}, "
+            f"{_snippets_table.c.language}, {_snippets_table.c.code}, "
+            f"{_snippets_table.c.description}, {_snippets_table.c.tags}, "
+            f"{_snippets_table.c.source}, {_snippets_table.c.created_at} "
+            f"FROM {_snippets_table.name} WHERE {where_sql} "
+            f"ORDER BY {_snippets_table.c.created_at} DESC LIMIT ?",
             params + [limit],
         )
         .fetchall()
@@ -154,7 +173,11 @@ def delete(uri: str) -> dict:
     from ov_mcp.shapes import shape_delete
 
     with write_conn() as c:
-        c.execute("UPDATE snippets SET archived=1 WHERE uri=?", (uri,))
+        c.execute(
+            f"UPDATE {_snippets_table.name} SET {_snippets_table.c.archived}=1 "
+            f"WHERE {_snippets_table.c.uri}=?",
+            (uri,),
+        )
         c.commit()
     return shape_delete(uri)
 

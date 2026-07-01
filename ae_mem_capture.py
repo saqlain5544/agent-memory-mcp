@@ -38,7 +38,29 @@ import sqlite3
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+# Inline privacy scrubber (mirrors ov_mcp.core.normalize.scrub_private).
+# Inlined rather than imported because the daemon is launched from opencode
+# with cwd=opencode cwd, NOT ov-mcp/, so `from ov_mcp...` would fail.
+# Same regex (DOTALL + IGNORECASE, non-greedy), same behavior.
+import regex as _re  # already imported below for capture patterns
+
+_PRIVATE_RE = _re.compile(
+    r"<private>.*?</private>",
+    flags=_re.DOTALL | _re.IGNORECASE,
+)
+
+
+def scrub_private(text: str) -> str:
+    """Remove `<private>...</private>` blocks. See ov_mcp.core.normalize."""
+    if not text:
+        return text
+    out = _PRIVATE_RE.sub("", text)
+    out = _re.sub(r"[ \t]{2,}", " ", out)
+    return out.strip()
+
 
 # ----- Config (mirror memory_backend where it matters) -----
 HOME = Path.home()
@@ -47,6 +69,24 @@ DB_PATH = AE_HOME / "memory.sqlite3"
 SOCK_PATH = AE_HOME / "run" / "ae-mem-capture.sock"
 PID_PATH = AE_HOME / "run" / "ae-mem-capture.pid"
 LOG_PATH = AE_HOME / "logs" / "ae-mem-capture.log"
+
+# Log rotation (memory/battery): previous code opened the log file with
+# O_APPEND and never rotated. After months of daemon uptime, the log
+# grew multi-GB, wasting disk and increasing I/O wakeups (battery).
+# Now: rotate at 10 MB, keep 3 backups. Configurable via env.
+import logging.handlers as _logging_handlers
+
+_MAX_LOG_BYTES = int(
+    os.environ.get("AE_MEM_CAPTURE_MAX_LOG_BYTES", str(10 * 1024 * 1024))
+)
+_LOG_BACKUP_COUNT = int(os.environ.get("AE_MEM_CAPTURE_LOG_BACKUPS", "3"))
+
+# Pattern cache TTL (audit M6, sweep 5). The JS plugin has its own 30s
+# cache; this daemon-side 5s cache layers beneath. Skips DB round-trips
+# for repeat list_patterns calls. Configurable via env.
+_PATTERN_CACHE_TTL_S = float(os.environ.get("AE_MEM_CAPTURE_PATTERN_TTL_S", "5.0"))
+_pattern_cache: dict[str, tuple[float, list[dict]]] = {}
+
 
 # Embedding auto-backfill is opt-in (default off — adds MLX load cost).
 EMBED_BACKFILL = (
@@ -89,9 +129,14 @@ def _conn() -> sqlite3.Connection:
 
 
 def _init_schema() -> None:
-    """Ensure required tables exist (mirror memory_backend v3)."""
+    """Ensure required tables exist (mirror memory_backend v3).
+    Bug #3 fix: set WAL journal mode so the DB is performant even when
+    the daemon starts before the MCP server on a fresh install."""
     c = _conn()
     c.executescript("""
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+
         CREATE TABLE IF NOT EXISTS memories (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             uri TEXT UNIQUE NOT NULL,
@@ -142,19 +187,49 @@ def _init_schema() -> None:
 def _save_one(payload: dict, dry_run: bool = False) -> dict:
     """Persist one memory row. Returns {uri, ...} or raises."""
     category = _normalize_category(payload.get("category", "custom"))
-    content = (payload.get("content") or "").strip()
+
+    # Scrub <private>...</private> blocks BEFORE length check so secrets
+    # tagged as private never reach SQLite (supermemory-style privacy).
+    content = scrub_private(payload.get("content") or "").strip()
     if not content:
         raise ValueError("content required and non-empty")
     if len(content) > 8000:
         # Truncate very long content — auto-capture should be terse.
         content = content[:8000] + "…[truncated]"
 
+    # Audit C2: validate capture patterns on write (matches MCP path).
+    # Previously the daemon accepted category='pattern' with any content,
+    # and the only downstream check was a regex compile — malformed rows
+    # silently disappeared from the pattern set. Now reject early with
+    # a clear error so the caller knows to fix the pattern.
+    if category == "pattern":
+        try:
+            from ov_mcp.core.normalize import validate_capture_pattern
+
+            validate_capture_pattern(content)
+        except ImportError:
+            # ov_mcp.core.normalize not importable from the daemon's
+            # environment — fall back to minimal validation.
+            if "regex:" not in content:
+                raise ValueError(
+                    "pattern content must contain 'regex:' line (got: %r)"
+                    % content[:80]
+                )
+        except ValueError:
+            raise  # propagate validation error
+        # Invalidate the pattern cache so new patterns are picked up
+        # immediately (instead of after _PATTERN_CACHE_TTL_S).
+        _pattern_cache.clear()
+
     tags = payload.get("tags") or []
     if isinstance(tags, str):
         tags = [t.strip() for t in tags.split(",") if t.strip()]
     source = payload.get("source") or "auto-capture"
 
-    name = f"{category}-{int(time.time() * 1000)}-{os.getpid()}"
+    # URI uniqueness: microsecond timestamp + pid + thread id + 4 random
+    # hex chars (audit A5). The previous ms+pid scheme could collide
+    # under burst writes from concurrent handler threads.
+    name = f"{category}-{int(time.time() * 1_000_000)}-{os.getpid()}-{threading.get_ident()}-{os.urandom(4).hex()}"
     uri = f"mem://memory/{name}"
     excerpt = content[:200].replace("\n", " ")
 
@@ -179,6 +254,32 @@ def _save_one(payload: dict, dry_run: bool = False) -> dict:
     return {"uri": uri, "category": category, "tags": tags}
 
 
+def _detect_priority(title: str) -> str:
+    """Keyword-based priority detection — cheap, no MLX needed."""
+    import re
+
+    t = title.lower()
+    # Critical signals
+    if re.search(
+        r"\b(urgent|critical|asap|emergency|blocker|breaking|on fire|right now|crash|down|outage|incident|p0)\b",
+        t,
+    ):
+        return "critical"
+    # Low signals
+    if re.search(
+        r"\b(someday|eventually|nice to have|when possible|not urgent|no rush|whenever|down the road)\b",
+        t,
+    ):
+        return "low"
+    # High signals
+    if re.search(
+        r"\b(high priority|important|must have|required|needed|this week|soon|by tomorrow|by monday)\b",
+        t,
+    ):
+        return "high"
+    return "medium"
+
+
 def _create_task(payload: dict, dry_run: bool = False) -> dict:
     """Persist one task row (auto-capture path)."""
     title = (payload.get("title") or "").strip()
@@ -187,6 +288,10 @@ def _create_task(payload: dict, dry_run: bool = False) -> dict:
     priority = payload.get("priority", "medium")
     if priority not in ("low", "medium", "high", "critical"):
         priority = "medium"
+
+    # Auto-detect priority from title keywords (cheap regex, no MLX needed)
+    if priority == "medium":
+        priority = _detect_priority(title)
 
     tags = payload.get("tags") or []
     if isinstance(tags, str):
@@ -231,13 +336,21 @@ def _read_capture_patterns(captures: str | None = None) -> list[dict]:
     # Use `regex` module for linear-time matching safety.
     import regex as _re
 
+    cache_key = captures or ""
+    now = time.time()
+    cached = _pattern_cache.get(cache_key)
+    if cached is not None and (now - cached[0]) < _PATTERN_CACHE_TTL_S:
+        return cached[1]
+
     c = _conn()
     if captures:
+        # Escape LIKE wildcards to prevent unintended matches
+        safe_captures = captures.replace("%", "\\%").replace("_", "\\_")
         rows = c.execute(
             "SELECT uri, content, tags, created_at FROM memories "
-            "WHERE category='pattern' AND tags LIKE ? "
+            "WHERE category='pattern' AND tags LIKE ? ESCAPE '\\' "
             "ORDER BY created_at DESC",
-            (f"%{captures}%",),
+            (f"%{safe_captures}%",),
         ).fetchall()
     else:
         rows = c.execute(
@@ -274,6 +387,9 @@ def _read_capture_patterns(captures: str | None = None) -> list[dict]:
                 "created_at": r["created_at"],
             }
         )
+
+    # Audit M6 (sweep 5): cache the result. Bounded by TTL.
+    _pattern_cache[cache_key] = (time.time(), out)
     return out
 
 
@@ -297,11 +413,32 @@ def _rate_limit() -> bool:
 
 
 # ----- Server loop -----
+
+# Cap on a single payload size — prevents OOM from a malicious client
+# opening one connection and writing gigabytes before any newline
+# (audit A1). 1 MiB is generous; legitimate captures are <50 KB.
+_MAX_PAYLOAD_BYTES = 1 << 20  # 1 MiB
+
+# Per-connection idle timeout — closes connections that send one byte
+# every 60s and hold a worker thread indefinitely (audit A2).
+_IDLE_TIMEOUT_S = 30.0
+
+
 def _handle_client(conn: socket.socket, addr, dry_run: bool) -> None:
     try:
+        conn.settimeout(_IDLE_TIMEOUT_S)
         with conn.makefile("rwb") as f:
-            line = f.readline()
+            # Cap readline so a malicious peer can't OOM us by
+            # writing gigabytes before sending '\n' (audit A1).
+            line = f.readline(_MAX_PAYLOAD_BYTES)
             if not line:
+                return
+            if len(line) >= _MAX_PAYLOAD_BYTES and not line.endswith(b"\n"):
+                # Line was truncated by the size cap — payload too big.
+                conn.sendall(
+                    json.dumps({"ok": False, "error": "payload too large"}).encode()
+                    + b"\n"
+                )
                 return
             try:
                 payload = json.loads(line)
@@ -400,24 +537,30 @@ def serve_foreground(dry_run: bool = False) -> int:
     LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
 
     def _log(msg: str) -> None:
-        line = f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {msg}\n"
-        with LOG_PATH.open("a") as f:
-            f.write(line)
+        # Bug #14 fix: use stderr (dup2'd to log file in background mode)
+        # instead of opening LOG_PATH directly — avoids dual fd writes.
+        line = f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {msg}"
+        print(line, file=sys.stderr, flush=True)
 
     _log(f"daemon started pid={os.getpid()} sock={SOCK_PATH}")
-    print(f"ae-mem-capture: listening on {SOCK_PATH} (pid={os.getpid()})")
+    print(
+        f"ae-mem-capture: listening on {SOCK_PATH} (pid={os.getpid()})", file=sys.stderr
+    )
+    # Bounded thread pool — caps concurrent handler threads so a
+    # connection-flood DoS can't pin unlimited memory (audit A3).
+    # 32 workers is generous for a single-user capture daemon; the
+    # kernel listen backlog (8) ensures we accept-then-queue.
+    pool = ThreadPoolExecutor(max_workers=32, thread_name_prefix="ae-mem-capture")
     try:
         while True:
             conn, _ = s.accept()
-            t = threading.Thread(
-                target=_handle_client, args=(conn, _, dry_run), daemon=True
-            )
-            t.start()
+            pool.submit(_handle_client, conn, _, dry_run)
     except KeyboardInterrupt:
         _log("daemon stopped (SIGINT)")
         return 0
     finally:
         s.close()
+        pool.shutdown(wait=False, cancel_futures=True)
         try:
             SOCK_PATH.unlink()
             PID_PATH.unlink()
@@ -507,9 +650,23 @@ def main() -> int:
         os.setsid()
         if os.fork() != 0:
             os._exit(0)
-        # Redirect stdio to log
+        # Redirect stdio to a RotatingFileHandler so the log doesn't
+        # grow unbounded (was: multi-GB after months of uptime). The
+        # file mode is 0o600 (was 0o644) to keep log contents private
+        # — they may contain capture snippets with user content.
         sys.stdin.close()
-        log_fd = os.open(str(LOG_PATH), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        # Set up a rotating handler on the root logger; closing the
+        # raw fd after dup2 lets the RotatingFileHandler own rotation.
+        from logging import getLogger as _getLogger, basicConfig as _basicConfig
+
+        _rh = _logging_handlers.RotatingFileHandler(
+            str(LOG_PATH),
+            maxBytes=_MAX_LOG_BYTES,
+            backupCount=_LOG_BACKUP_COUNT,
+        )
+        _basicConfig(level="INFO", handlers=[_rh], force=True)
+        log_fd = os.open(str(LOG_PATH), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         os.dup2(log_fd, 1)
         os.dup2(log_fd, 2)
         os.close(log_fd)

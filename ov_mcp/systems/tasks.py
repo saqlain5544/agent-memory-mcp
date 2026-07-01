@@ -23,6 +23,7 @@ from ov_mcp.core.normalize import (
     require_nonempty_string,
     slug,
 )
+from ov_mcp.core.schema import tasks as _tasks_table
 from ov_mcp.shapes import shape_delete, shape_get, shape_item, shape_list
 
 
@@ -48,9 +49,13 @@ def create(
 
     with write_conn() as c:
         c.execute(
-            "INSERT INTO tasks "
-            "(uri, title, description, owner, due_at, priority, status, tags, source) "
-            "VALUES (?,?,?,?,?,?,?,?,?)",
+            f"INSERT INTO {_tasks_table.name} "
+            f"({_tasks_table.c.uri}, {_tasks_table.c.title}, "
+            f"{_tasks_table.c.description}, {_tasks_table.c.owner}, "
+            f"{_tasks_table.c.due_at}, {_tasks_table.c.priority}, "
+            f"{_tasks_table.c.status}, {_tasks_table.c.tags}, "
+            f"{_tasks_table.c.source}) "
+            f"VALUES (?,?,?,?,?,?,?,?,?)",
             (
                 uri,
                 title,
@@ -99,43 +104,46 @@ def update(
     if due_at is not None:
         due_at = normalize_due_at(due_at)
 
-    sets = ["updated_at=strftime('%s','now')"]
+    sets = [f"{_tasks_table.c.updated_at}=strftime('%s','now')"]
     params: list = []
     if status is not None:
-        sets.append("status=?")
+        sets.append(f"{_tasks_table.c.status}=?")
         params.append(status)
         if status == "done":
-            sets.append("completed_at=strftime('%s','now')")
+            sets.append(f"{_tasks_table.c.completed_at}=strftime('%s','now')")
     if priority is not None:
-        sets.append("priority=?")
+        sets.append(f"{_tasks_table.c.priority}=?")
         params.append(priority)
     if title is not None:
-        sets.append("title=?")
+        sets.append(f"{_tasks_table.c.title}=?")
         params.append(title)
     if description is not None:
-        sets.append("description=?")
+        sets.append(f"{_tasks_table.c.description}=?")
         params.append(description)
     if due_at is not None:
-        sets.append("due_at=?")
+        sets.append(f"{_tasks_table.c.due_at}=?")
         params.append(due_at)
     if owner is not None:
-        sets.append("owner=?")
+        sets.append(f"{_tasks_table.c.owner}=?")
         params.append(owner)
 
     params.append(uri)
     with write_conn() as c:
         if add_tags:
             existing = c.execute(
-                "SELECT tags FROM tasks WHERE uri=? AND archived=0", (uri,)
+                f"SELECT {_tasks_table.c.tags} FROM {_tasks_table.name} "
+                f"WHERE {_tasks_table.c.uri}=? AND {_tasks_table.c.archived}=0",
+                (uri,),
             ).fetchone()
             if existing is None:
                 raise ValueError(f"task not found: {uri}")
             current = json.loads(existing["tags"]) if existing["tags"] else []
             merged = list(dict.fromkeys(current + add_tags))
-            sets.append("tags=?")
+            sets.append(f"{_tasks_table.c.tags}=?")
             params.insert(-1, json.dumps(merged))
         c.execute(
-            f"UPDATE tasks SET {', '.join(sets)} WHERE uri=? AND archived=0",
+            f"UPDATE {_tasks_table.name} SET {', '.join(sets)} "
+            f"WHERE {_tasks_table.c.uri}=? AND {_tasks_table.c.archived}=0",
             params,
         )
         c.commit()
@@ -154,35 +162,41 @@ def list_all(
     Default order: priority (critical first), then due_at, then created.
     """
     c = conn()
-    where = ["archived=0"]
+    where = [f"{_tasks_table.c.archived}=0"]
     params: list = []
     if status:
-        where.append("status=?")
+        where.append(f"{_tasks_table.c.status}=?")
         params.append(status)
     if priority:
-        where.append("priority=?")
+        where.append(f"{_tasks_table.c.priority}=?")
         params.append(priority)
     if owner:
-        where.append("owner=?")
+        where.append(f"{_tasks_table.c.owner}=?")
         params.append(owner)
     if tag:
-        where.append("tags LIKE ?")
-        params.append(f'%"{tag}"%')
+        # Escape LIKE wildcards in user-controlled tag value
+        safe_tag = tag.replace("%", "\\%").replace("_", "\\_")
+        where.append(f"{_tasks_table.c.tags} LIKE ? ESCAPE '\\'")
+        params.append(f'%"{safe_tag}"%')
     where_sql = " AND ".join(where)
     rows = c.execute(
         f"""
-        SELECT uri, title, description, owner, due_at, priority, status,
-               tags, source, created_at, updated_at, completed_at
-        FROM tasks WHERE {where_sql}
+        SELECT {_tasks_table.c.uri}, {_tasks_table.c.title},
+               {_tasks_table.c.description}, {_tasks_table.c.owner},
+               {_tasks_table.c.due_at}, {_tasks_table.c.priority},
+               {_tasks_table.c.status}, {_tasks_table.c.tags},
+               {_tasks_table.c.source}, {_tasks_table.c.created_at},
+               {_tasks_table.c.updated_at}, {_tasks_table.c.completed_at}
+        FROM {_tasks_table.name} WHERE {where_sql}
         ORDER BY
-          CASE priority
+          CASE {_tasks_table.c.priority}
             WHEN 'critical' THEN 0
             WHEN 'high'     THEN 1
             WHEN 'medium'   THEN 2
             WHEN 'low'      THEN 3
           END,
-          COALESCE(due_at, 9999999999) ASC,
-          created_at ASC
+          COALESCE({_tasks_table.c.due_at}, 9999999999) ASC,
+          {_tasks_table.c.created_at} ASC
         LIMIT ?
         """,
         params + [limit],
@@ -222,9 +236,14 @@ def get(uri: str) -> dict:
     row = (
         conn()
         .execute(
-            "SELECT uri, title, description, owner, due_at, priority, status, "
-            "tags, source, created_at, updated_at, completed_at "
-            "FROM tasks WHERE uri=? AND archived=0",
+            f"SELECT {_tasks_table.c.uri}, {_tasks_table.c.title}, "
+            f"{_tasks_table.c.description}, {_tasks_table.c.owner}, "
+            f"{_tasks_table.c.due_at}, {_tasks_table.c.priority}, "
+            f"{_tasks_table.c.status}, {_tasks_table.c.tags}, "
+            f"{_tasks_table.c.source}, {_tasks_table.c.created_at}, "
+            f"{_tasks_table.c.updated_at}, {_tasks_table.c.completed_at} "
+            f"FROM {_tasks_table.name} "
+            f"WHERE {_tasks_table.c.uri}=? AND {_tasks_table.c.archived}=0",
             (uri,),
         )
         .fetchone()
@@ -237,9 +256,118 @@ def get(uri: str) -> dict:
 def delete(uri: str) -> dict:
     """Soft-delete (archive) a task by URI."""
     with write_conn() as c:
-        c.execute("UPDATE tasks SET archived=1 WHERE uri=?", (uri,))
+        c.execute(
+            f"UPDATE {_tasks_table.name} SET {_tasks_table.c.archived}=1 "
+            f"WHERE {_tasks_table.c.uri}=?",
+            (uri,),
+        )
         c.commit()
     return shape_delete(uri)
 
 
-__all__ = ["create", "update", "list_all", "get", "delete"]
+def complete_bulk(uris: list[str]) -> dict:
+    """Mark multiple tasks done in one transaction (sets status='done' + completed_at).
+
+    Returns canonical `{succeeded, failed, total}`. Failed = not_found or already archived.
+    """
+    if not uris:
+        return {"succeeded": 0, "failed": [], "total": 0}
+    succeeded = 0
+    failed: list[dict] = []
+    now = time.time()
+    with write_conn() as c:
+        for uri in uris:
+            try:
+                cur = c.execute(
+                    f"UPDATE {_tasks_table.name} SET "
+                    f"{_tasks_table.c.status}='done', "
+                    f"{_tasks_table.c.completed_at}=?, "
+                    f"{_tasks_table.c.updated_at}=? "
+                    f"WHERE {_tasks_table.c.uri}=? AND {_tasks_table.c.archived}=0 "
+                    f"AND {_tasks_table.c.status} != 'done'",
+                    (now, now, uri),
+                )
+                if cur.rowcount > 0:
+                    succeeded += 1
+                else:
+                    failed.append({"uri": uri, "reason": "not_found_or_already_done"})
+            except Exception as e:
+                failed.append({"uri": uri, "reason": str(e)})
+        c.commit()
+    return {"succeeded": succeeded, "failed": failed, "total": len(uris)}
+
+
+def delete_bulk(uris: list[str]) -> dict:
+    """Soft-delete (archive) multiple tasks in one transaction.
+
+    Returns canonical `{succeeded, failed, total}`.
+    """
+    if not uris:
+        return {"succeeded": 0, "failed": [], "total": 0}
+    succeeded = 0
+    failed: list[dict] = []
+    with write_conn() as c:
+        for uri in uris:
+            try:
+                cur = c.execute(
+                    f"UPDATE {_tasks_table.name} SET {_tasks_table.c.archived}=1 "
+                    f"WHERE {_tasks_table.c.uri}=? AND {_tasks_table.c.archived}=0",
+                    (uri,),
+                )
+                if cur.rowcount > 0:
+                    succeeded += 1
+                else:
+                    failed.append(
+                        {"uri": uri, "reason": "not_found_or_already_archived"}
+                    )
+            except Exception as e:
+                failed.append({"uri": uri, "reason": str(e)})
+        c.commit()
+    return {"succeeded": succeeded, "failed": failed, "total": len(uris)}
+
+
+__all__ = [
+    "create",
+    "update",
+    "list_all",
+    "get",
+    "delete",
+    "complete_bulk",
+    "delete_bulk",
+    "search",
+]
+
+
+def search(query: str, limit: int = 25) -> dict:
+    """Search tasks by title + description using LIKE."""
+    if not query or not query.strip():
+        return _empty_search_result(query)
+    c = conn()
+    like_q = f"%{query}%"
+    rows = c.execute(
+        "SELECT t.uri, t.title, t.description, t.owner, t.priority, t.status, "
+        "t.due_at, t.tags, t.source, t.created_at, "
+        "COALESCE(t.updated_at, t.created_at) as updated_at, "
+        "t.completed_at "
+        "FROM tasks t "
+        "WHERE COALESCE(t.archived,0)=0 "
+        "AND (t.title LIKE ? OR t.description LIKE ?) "
+        "ORDER BY t.created_at DESC LIMIT ?",
+        (like_q, like_q, limit),
+    ).fetchall()
+    items = [_row_to_dict(r) for r in rows]
+    return shape_list(items, filter={"query": query, "limit": limit})
+
+
+def _fts5_query(q: str) -> str:
+    import re
+
+    safe = re.sub(r"[^\w\s-]", "", q)
+    tokens = [t for t in safe.split() if t]
+    if not tokens:
+        return '""'
+    return " OR ".join(f'"{t}"' for t in tokens)
+
+
+def _empty_search_result(query: str) -> dict:
+    return shape_list([], filter={"query": query, "limit": 0})

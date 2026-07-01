@@ -19,6 +19,7 @@ from ov_mcp.core.normalize import (
     make_uri,
     slug,
 )
+from ov_mcp.core.schema import decisions as _decisions_table
 from ov_mcp.shapes import shape_delete, shape_get, shape_item, shape_list, shape_search
 
 
@@ -45,14 +46,21 @@ def save(
 
     with write_conn() as c:
         existing = c.execute(
-            "SELECT uri FROM decisions WHERE title=?", (title,)
+            f"SELECT {_decisions_table.c.uri} FROM {_decisions_table.name} "
+            f"WHERE {_decisions_table.c.title}=?",
+            (title,),
         ).fetchone()
         if existing:
             uri = existing["uri"]
             c.execute(
-                "UPDATE decisions SET context=?, options=?, choice=?, rationale=?, "
-                "owner=?, status=?, tags=?, updated_at=strftime('%s','now'), archived=0 "
-                "WHERE uri=?",
+                f"UPDATE {_decisions_table.name} SET "
+                f"{_decisions_table.c.context}=?, {_decisions_table.c.options}=?, "
+                f"{_decisions_table.c.choice}=?, {_decisions_table.c.rationale}=?, "
+                f"{_decisions_table.c.owner}=?, {_decisions_table.c.status}=?, "
+                f"{_decisions_table.c.tags}=?, "
+                f"{_decisions_table.c.updated_at}=strftime('%s','now'), "
+                f"{_decisions_table.c.archived}=0 "
+                f"WHERE {_decisions_table.c.uri}=?",
                 (
                     context,
                     json.dumps(options),
@@ -66,9 +74,13 @@ def save(
             )
         else:
             c.execute(
-                "INSERT INTO decisions "
-                "(uri, title, context, options, choice, rationale, owner, status, tags) "
-                "VALUES (?,?,?,?,?,?,?,?,?)",
+                f"INSERT INTO {_decisions_table.name} "
+                f"({_decisions_table.c.uri}, {_decisions_table.c.title}, "
+                f"{_decisions_table.c.context}, {_decisions_table.c.options}, "
+                f"{_decisions_table.c.choice}, {_decisions_table.c.rationale}, "
+                f"{_decisions_table.c.owner}, {_decisions_table.c.status}, "
+                f"{_decisions_table.c.tags}) "
+                f"VALUES (?,?,?,?,?,?,?,?,?)",
                 (
                     uri,
                     title,
@@ -99,9 +111,14 @@ def get(uri: str) -> dict:
     row = (
         conn()
         .execute(
-            "SELECT uri, title, context, options, choice, rationale, owner, "
-            "status, tags, created_at, updated_at "
-            "FROM decisions WHERE uri=? AND archived=0",
+            f"SELECT {_decisions_table.c.uri}, {_decisions_table.c.title}, "
+            f"{_decisions_table.c.context}, {_decisions_table.c.options}, "
+            f"{_decisions_table.c.choice}, {_decisions_table.c.rationale}, "
+            f"{_decisions_table.c.owner}, {_decisions_table.c.status}, "
+            f"{_decisions_table.c.tags}, {_decisions_table.c.created_at}, "
+            f"{_decisions_table.c.updated_at}, {_decisions_table.c.superseded_by} "
+            f"FROM {_decisions_table.name} "
+            f"WHERE {_decisions_table.c.uri}=? AND {_decisions_table.c.archived}=0",
             (uri,),
         )
         .fetchone()
@@ -122,6 +139,7 @@ def get(uri: str) -> dict:
             "tags": json.loads(row["tags"]) if row["tags"] else [],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
+            "superseded_by": row["superseded_by"],  # sweep 4 fix
         },
     )
 
@@ -133,18 +151,22 @@ def list_all(
 ) -> dict:
     """Canonical list shape: `{items, total, filter}`."""
     c = conn()
-    where = ["archived=0"]
+    where = [f"{_decisions_table.c.archived}=0"]
     params: list = []
     if status:
-        where.append("status=?")
+        where.append(f"{_decisions_table.c.status}=?")
         params.append(status)
     if tag:
-        where.append("tags LIKE ?")
+        where.append(f"{_decisions_table.c.tags} LIKE ?")
         params.append(f'%"{tag}"%')
     where_sql = " AND ".join(where)
     rows = c.execute(
-        f"SELECT uri, title, choice, status, owner, tags, created_at "
-        f"FROM decisions WHERE {where_sql} ORDER BY created_at DESC LIMIT ?",
+        f"SELECT {_decisions_table.c.uri}, {_decisions_table.c.title}, "
+        f"{_decisions_table.c.choice}, {_decisions_table.c.status}, "
+        f"{_decisions_table.c.owner}, {_decisions_table.c.tags}, "
+        f"{_decisions_table.c.created_at} "
+        f"FROM {_decisions_table.name} WHERE {where_sql} "
+        f"ORDER BY {_decisions_table.c.created_at} DESC LIMIT ?",
         params + [limit],
     ).fetchall()
     items = [
@@ -171,21 +193,25 @@ def search(
     t0 = time.perf_counter()
     like = f"%{query}%"
     where = [
-        "archived=0",
-        "(title LIKE ? OR choice LIKE ? OR rationale LIKE ? OR context LIKE ?)",
+        f"{_decisions_table.c.archived}=0",
+        f"({_decisions_table.c.title} LIKE ? OR {_decisions_table.c.choice} LIKE ? "
+        f"OR {_decisions_table.c.rationale} LIKE ? OR {_decisions_table.c.context} LIKE ?)",
     ]
     params: list = [like, like, like, like]
     if status:
-        where.append("status=?")
+        where.append(f"{_decisions_table.c.status}=?")
         params.append(status)
     where_sql = " AND ".join(where)
     rows = (
         conn()
         .execute(
             f"""
-        SELECT uri, title, choice, rationale, status, owner, tags, created_at
-        FROM decisions WHERE {where_sql}
-        ORDER BY created_at DESC LIMIT ?
+        SELECT {_decisions_table.c.uri}, {_decisions_table.c.title},
+               {_decisions_table.c.choice}, {_decisions_table.c.rationale},
+               {_decisions_table.c.status}, {_decisions_table.c.owner},
+               {_decisions_table.c.tags}, {_decisions_table.c.created_at}
+        FROM {_decisions_table.name} WHERE {where_sql}
+        ORDER BY {_decisions_table.c.created_at} DESC LIMIT ?
         """,
             params + [limit],
         )
@@ -214,12 +240,17 @@ def update_status(uri: str, status: str, supersedes: Optional[str] = None) -> di
         raise ValueError(f"status must be one of {DECISION_STATUSES}")
     with write_conn() as c:
         c.execute(
-            "UPDATE decisions SET status=?, updated_at=strftime('%s','now') WHERE uri=?",
+            f"UPDATE {_decisions_table.name} SET "
+            f"{_decisions_table.c.status}=?, "
+            f"{_decisions_table.c.updated_at}=strftime('%s','now') "
+            f"WHERE {_decisions_table.c.uri}=?",
             (status, uri),
         )
         if supersedes:
             c.execute(
-                "UPDATE decisions SET status='superseded', supersedes_by=? WHERE uri=?",
+                f"UPDATE {_decisions_table.name} SET status='superseded', "
+                f"{_decisions_table.c.superseded_by}=? "
+                f"WHERE {_decisions_table.c.uri}=?",
                 (uri, supersedes),
             )
         c.commit()

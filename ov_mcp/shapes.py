@@ -21,7 +21,9 @@ import time
 from typing import Any, Literal, Optional
 
 
-_TypeLiteral = Literal["memory", "skill", "bookmark", "snippet", "decision", "task"]
+_TypeLiteral = Literal[
+    "memory", "skill", "bookmark", "snippet", "decision", "task", "file", "file_chunk"
+]
 
 
 def shape_item(

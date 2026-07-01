@@ -29,6 +29,8 @@ def list_patterns(
     """
     c = conn()
     if captures:
+        # Escape LIKE wildcards in the filter value (safe for internal API)
+        safe_captures = captures.replace("%", "\\%").replace("_", "\\_")
         rows = c.execute(
             """
             SELECT m.uri, m.content, m.tags, m.created_at
@@ -36,10 +38,10 @@ def list_patterns(
             LEFT JOIN memory_confidence c ON c.uri = m.uri
             WHERE m.category='pattern'
               AND COALESCE(c.archived, 0) = 0
-              AND m.tags LIKE ?
+              AND m.tags LIKE ? ESCAPE '\\'
             ORDER BY m.created_at DESC LIMIT ?
             """,
-            (f"%{captures}%", limit),
+            (f"%{safe_captures}%", limit),
         ).fetchall()
     else:
         rows = c.execute(
