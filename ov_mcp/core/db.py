@@ -1003,26 +1003,48 @@ _vec_lock = threading.Lock()
 
 
 def _sqlite_vec_available(c: sqlite3.Connection) -> bool:
-    """Probe whether the sqlite-vec extension can be loaded on this connection."""
+    """Probe whether the sqlite-vec extension can be loaded on this connection.
+
+    Loads the extension on the provided connection (if not already loaded)
+    and verifies it works. Per-connection loading — each `conn()` call
+    gets its own loaded extension. Caches the import-success status
+    (not the per-connection load state) to avoid re-importing sqlite_vec
+    on every call.
+    """
     global _VEC_ENABLED
     with _vec_lock:
-        if _VEC_ENABLED is not None:
-            return _VEC_ENABLED
+        if _VEC_ENABLED is False:
+            # We've already established the module can't be imported.
+            return False
+        if _VEC_ENABLED is None:
+            # First call: probe importability once.
+            try:
+                import sqlite_vec  # noqa: F401
+
+                _VEC_ENABLED = True
+            except Exception as e:
+                _VEC_ENABLED = False
+                print(
+                    f"[ov_mcp.core.db] sqlite-vec unavailable: {e}",
+                    file=sys.stderr,
+                )
+                return False
+        # We have a usable import. Now actually load the extension on
+        # THIS specific connection. Each connection needs its own load
+        # call because enable_load_extension is per-connection.
         try:
             c.enable_load_extension(True)
-            import sqlite_vec  # local import — only fails if not installed
+            import sqlite_vec  # local import
 
             sqlite_vec.load(c)
-            # Verify it actually works
             c.execute("SELECT vec_version()").fetchone()
-            _VEC_ENABLED = True
         except Exception as e:
-            _VEC_ENABLED = False
             print(
-                f"[ov_mcp.core.db] sqlite-vec unavailable, hybrid search disabled: {e}",
+                f"[ov_mcp.core.db] sqlite-vec load failed on this conn: {e}",
                 file=sys.stderr,
             )
-    return _VEC_ENABLED
+            return False
+    return True
 
 
 def ensure_memories_vec(c: sqlite3.Connection, embed_dim: int = 1024) -> dict:
