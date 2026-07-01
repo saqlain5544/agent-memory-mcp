@@ -309,7 +309,12 @@ async def list_tools() -> list[Tool]:
                 "`bump` (silent dedup, legacy), `refuse` (reject the save).\n\n"
                 "**Scope**: 'user' (cross-project, persistent) | 'project' (default, "
                 "scoped to current project) | None (global, no container tag). The "
-                "scope tag is auto-derived via sha256 so recall can filter to one."
+                "scope tag is auto-derived via sha256 so recall can filter to one.\n\n"
+                "**v3.0+ Epistemic state** (optional): 'fact' (requires source citation), "
+                "'verified_inference' (default), 'hypothesis', 'speculation'. Use 'fact' "
+                "only when you have a source — the API rejects fact saves without sources.\n\n"
+                "**v3.0+ Sources** (optional list of source_uris): cite provenance documents. "
+                "Required when epistemic_state='fact'."
             ),
             inputSchema={
                 "type": "object",
@@ -334,6 +339,22 @@ async def list_tools() -> list[Tool]:
                         "type": "boolean",
                         "default": False,
                         "description": "Skip dedup check entirely.",
+                    },
+                    "epistemic_state": {
+                        "type": "string",
+                        "enum": [
+                            "fact",
+                            "verified_inference",
+                            "hypothesis",
+                            "speculation",
+                        ],
+                        "default": "verified_inference",
+                        "description": "v3.0+ confidence level. 'fact' requires source citation (rejected otherwise).",
+                    },
+                    "sources": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "v3.0+ list of source URIs this memory cites. Use source_save first to create them.",
                     },
                 },
                 "required": ["category", "content"],
@@ -1778,6 +1799,13 @@ def _handle_memory_save(args: dict) -> dict:
         # memory with the container — direct path uses the same payload.
         "scope": args.get("scope"),
     }
+    # v3.0+: epistemic state + source citations. Pass through to
+    # mb.save_memory → ov_mcp.systems.memories.save. The save() function
+    # handles defaults (verified_inference) and validation (fact grounding).
+    if "epistemic_state" in args:
+        payload["epistemic_state"] = args["epistemic_state"]
+    if "sources" in args and args["sources"]:
+        payload["sources"] = args["sources"]
     if WRITE_APPROVAL:
         return _staged(
             "memory_save",

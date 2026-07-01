@@ -68,6 +68,7 @@ from ov_mcp.systems.memories import (
     merge_duplicates,
     save as save_memory,
     search as search_memories,
+    hybrid_search_v4,
     set_core_memory,
 )
 from ov_mcp.systems.patterns import list_patterns as list_capture_patterns

@@ -108,6 +108,7 @@ from ov_mcp.systems import (
     merge_duplicates,
     save_memory,
     search_memories,
+    hybrid_search_v4 as hybrid_search_v4,
     search_skills,
     memory_recall_rewritten as search_recall_rewritten,
     set_core_memory,
